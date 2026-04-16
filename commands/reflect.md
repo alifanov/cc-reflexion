@@ -1,6 +1,6 @@
 ---
 description: Analyze recent sessions and propose improvements to CLAUDE.md, skills, and subagents
-allowed-tools: Read, Write, Edit, Bash, Glob, Grep, AskUserQuestion, TodoWrite
+allowed-tools: Read, Write, Edit, Bash, Glob, Grep, AskUserQuestion
 ---
 
 ## Arguments
@@ -20,39 +20,25 @@ allowed-tools: Read, Write, Edit, Bash, Glob, Grep, AskUserQuestion, TodoWrite
 
 **Scope: current project only.** Only scan sessions from the project directory shown in "Current project" above. Never scan sessions from other projects.
 
-Scan session history directly (no queue, no hooks). Find three types of improvements, then offer to create them.
+Scan session history directly. Find three types of improvements, then offer to create them.
 
 ---
 
-### Step 1: Initialize task tracking
+### Step 1: Find session files for the current project
 
-Use TodoWrite with tasks:
-1. "Find session files"
-2. "Extract signals from sessions"
-3. "Categorize: CLAUDE.md / Skills / Subagents"
-4. "Present unified summary"
-5. "Apply approved items"
+**1a. Find the project session folder:**
 
----
-
-### Step 2: Find session files for the current project
-
-**ONLY** scan the session folder that corresponds to the "Current project" path above. Do not read sessions from any other project folder.
-
-**2a. Find the project session folder:**
-
-Run these separately (do NOT combine into a compound command):
 ```bash
 ls ~/.claude/projects/ | grep -i "$(basename $(pwd) | tr '_' '-')"
 ```
-If no match, try without the transform:
+If no match:
 ```bash
 ls ~/.claude/projects/ | grep -i "$(basename $(pwd))"
 ```
 
 If still no match, report "No session history found for this project" and exit.
 
-**2b. List recent session files (non-agent, by recency):**
+**1b. List recent session files (non-agent, by recency):**
 ```bash
 ls -lt ~/.claude/projects/[PROJECT_FOLDER]/*.jsonl 2>/dev/null | grep -v '/agent-'
 ```
@@ -61,37 +47,79 @@ Apply `--days N` filter by checking file mtime. Default: 14 days.
 
 ---
 
-### Step 3: Extract signals
+### Step 2: Extract signals
 
-Read each session file (JSONL) directly using the Read tool. Parse line by line — each line is a JSON object.
+For each session file, run this inline parser to pre-filter signal lines before analysis. Replace `SESSION_FILE` with the actual path:
 
-Always filter out entries where `isMeta: true` — they are command expansions, not user messages.
+```bash
+python3 - SESSION_FILE << 'PYEOF'
+import json, sys
+from pathlib import Path
 
-**User messages (corrections, preferences):**
+path = Path(sys.argv[1])
+out = {'corrections': [], 'rejections': [], 'agent_calls': [], 'retry_tools': []}
+prev_tool = None
 
-Lines with `"type": "user"` where `message.content` contains `{"type": "text"}` items. Read the text and look for correction signals: "no, use X", "don't do Y", "stop doing Z", "actually", "that's wrong", "remember:", "always X", "never X".
+for line in path.read_text(errors='replace').splitlines():
+    if not line.strip():
+        continue
+    try:
+        e = json.loads(line)
+    except Exception:
+        continue
+    if e.get('isMeta'):
+        continue
+    t = e.get('type')
+    content = e.get('message', {}).get('content', [])
+    if not isinstance(content, list):
+        continue
+    if t == 'user':
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get('type') == 'text':
+                text = item.get('text', '').strip()
+                if text:
+                    out['corrections'].append(text)
+            if item.get('type') == 'tool_result' and item.get('is_error'):
+                c = item.get('content', '')
+                if isinstance(c, list):
+                    c = ' '.join(x.get('text', '') for x in c if isinstance(x, dict))
+                if c:
+                    out['rejections'].append(c)
+    elif t == 'assistant':
+        for item in content:
+            if not isinstance(item, dict):
+                continue
+            if item.get('type') == 'tool_use':
+                name = item.get('name', '')
+                if name == 'Agent':
+                    inp = item.get('input', {})
+                    desc = inp.get('description') or inp.get('prompt', '')[:120]
+                    if desc:
+                        out['agent_calls'].append(desc)
+                if name == prev_tool:
+                    out['retry_tools'].append(name)
+                prev_tool = name
 
-**Tool rejections (high-confidence corrections):**
+print(json.dumps(out, ensure_ascii=False, indent=2))
+PYEOF
+```
 
-Lines with `"type": "user"` where `message.content` contains `{"type": "tool_result", "is_error": true}`. The content text often includes `"the user said:\n[feedback]"` — extract that feedback. Always treat these as high-confidence corrections.
+This outputs structured JSON with four signal types. Analyze the output semantically:
 
-**Retry patterns and tool failures:**
+- **`corrections`** — all user messages; look for: "no, use X", "don't do Y", "actually", "that's wrong", "remember:", "always/never X"
+- **`rejections`** — tool rejections; always high-confidence corrections, always include
+- **`agent_calls`** — Agent invocations; group by semantic similarity across sessions
+- **`retry_tools`** — tools that were called twice in a row (retry loop signal)
 
-Look for assistant blocks where the same tool is called 2+ times in a row with errors, or an assistant block immediately followed by a corrected re-attempt. These signal a missing skill or missing CLAUDE.md context.
-
-**Decision pivots:**
-
-Look for sequences where several tool calls happen, then a user message clearly changes direction ("actually, let's do X instead", "forget that, start over"). These signal either a missing skill or a gap in CLAUDE.md context.
-
-**Agent tool invocations (for subagent detection):**
-
-Lines with `"type": "assistant"` where `message.content` contains `{"type": "tool_use", "name": "Agent"}`. Extract the `input.description` or first 120 chars of `input.prompt`.
+Also look for **decision pivots**: user messages that clearly redirect after several tool calls ("forget that", "start over", "actually let's do X").
 
 ---
 
-### Step 4: Categorize findings with root-cause mapping
+### Step 3: Categorize findings
 
-**Think semantically, not with regex.** For every finding, identify the root cause and map it to the artifact type that fixes it:
+**Think semantically, not with regex.** For every finding, identify the root cause:
 
 | Root cause | Maps to |
 |---|---|
@@ -101,42 +129,17 @@ Lines with `"type": "assistant"` where `message.content` contains `{"type": "too
 | Recurring multi-step workflow (2+ sessions) | Skill |
 | Repeated Agent delegation (2+ times, same category) | Subagent |
 
-#### CLAUDE.md candidates
-Sources:
-- User corrections ("no, use X", "don't do Y", "stop doing Z")
-- Tool rejections — always high-confidence, always include
-- Explicit preferences ("remember:", "always X")
-- Guardrails ("don't add X unless I ask", "only change what I asked")
-- Tool failures that reveal missing project context (env vars, paths, service URLs)
-- Decision pivots caused by Claude starting with the wrong approach
-
-For each: determine target:
+**CLAUDE.md target:**
 - Model names, general "always/never" patterns → **global** (`~/.claude/CLAUDE.md`)
 - Project paths, specific tools, DB names → **project** (`./CLAUDE.md`)
 - "Don't X unless asked" constraints → **global guardrail**
 
-#### Skill candidates
-Sources:
-- 2+ sessions with similar multi-step workflows
-- Same intent expressed in different words ("deploy", "push to prod", "ship it")
-- Sequences where 4+ tool calls were needed for the same recurring task type
-- Retry loops where a tool kept failing — the fix steps are the skill
-
-Skip anything already in existing skills (listed in Context above).
-
-#### Subagent candidates
-Sources:
-- Agent tool calls across sessions grouped by semantic similarity of `description`
-- 2+ invocations for the same category of task → candidate
-- Example categories: "security review", "PR summary", "research", "test analysis"
-
-Skip anything already in existing agents (listed in Context above).
+Skip anything already covered in existing CLAUDE.md files (loaded in Context above).
+Skip skill/subagent candidates already in existing skills/agents.
 
 ---
 
-### Step 5: Present unified summary
-
-Show all findings in one block. Each finding includes a **why** label showing the root cause:
+### Step 4: Present unified summary
 
 ```
 ════════════════════════════════════════════════════════════
@@ -156,51 +159,26 @@ SKILLS  ([Y] candidates)
 ────────────────────────────────────────────────────────────
   #4  /deploy-check    "check deploy / verify prod"
                        why: recurring workflow, 4+ tool calls (3 sessions)
-  #5  /db-migrate      database migration workflow
-                       why: retry loop — same steps failed and re-run (2 sessions)
 
 SUBAGENTS  ([Z] candidates)
 ────────────────────────────────────────────────────────────
-  #6  security-reviewer   security code review tasks
+  #5  security-reviewer   security code review tasks
                           why: Agent delegated 4× with similar prompts
-  #7  pr-summarizer       PR description generation
-                          why: Agent delegated 2× with identical structure
 
 ════════════════════════════════════════════════════════════
 ```
 
-Omit any category with 0 findings.
+Omit any category with 0 findings. If `--dry-run`, exit here.
 
-Use AskUserQuestion with multiSelect:
-```json
-{
-  "questions": [{
-    "question": "Select items to apply:",
-    "header": "Reflect",
-    "multiSelect": true,
-    "options": [
-      {"label": "#1 CLAUDE.md: Use uv (global)",           "description": "Add to ~/.claude/CLAUDE.md"},
-      {"label": "#2 CLAUDE.md: Load .env (project)",       "description": "Add to ./CLAUDE.md"},
-      {"label": "#3 CLAUDE.md: No docstrings (guardrail)", "description": "Add to ~/.claude/CLAUDE.md"},
-      {"label": "#4 Skill: /deploy-check",                 "description": "Create .claude/commands/deploy-check.md"},
-      {"label": "#5 Skill: /db-migrate",                   "description": "Create .claude/commands/db-migrate.md"},
-      {"label": "#6 Subagent: security-reviewer",          "description": "Create .claude/agents/security-reviewer.md"},
-      {"label": "#7 Subagent: pr-summarizer",              "description": "Create .claude/agents/pr-summarizer.md"},
-      {"label": "Apply all",                               "description": "Create/update everything above"}
-    ]
-  }]
-}
-```
-
-If `--dry-run`, print the summary and exit without prompting.
+Use AskUserQuestion with multiSelect to let the user choose what to apply.
 
 ---
 
-### Step 6: Apply selected items
+### Step 5: Apply selected items
 
 #### CLAUDE.md items
 
-Read the target file, then Edit to insert the entry under the appropriate section. Create the section if missing. Standard section headers:
+Read the target file, then Edit to insert under the appropriate section (create if missing):
 
 - `## LLM / Model Preferences` — model names, versions
 - `## Tool Usage` — APIs, MCP tools
@@ -213,9 +191,7 @@ Format: single bullet, imperative, concise. Example: `- Use uv instead of pip fo
 #### Skill files
 
 Create `.claude/commands/<name>.md` (project) or `~/.claude/commands/<name>.md` (global).
-Create `.claude/commands/` if it doesn't exist.
 
-Template:
 ```markdown
 ---
 description: [one-line description]
@@ -230,13 +206,11 @@ allowed-tools: [tools observed in the workflow]
 [What this skill does, derived from the observed pattern]
 
 ### Steps
-
 1. [Step inferred from session observations]
 2. ...
 
 ### Guardrails
-
-[Any corrections observed during this workflow, if any]
+[Any corrections observed during this workflow]
 
 ---
 *Generated by /reflect from [N] session patterns*
@@ -245,9 +219,7 @@ allowed-tools: [tools observed in the workflow]
 #### Subagent files
 
 Create `.claude/agents/<name>.md` (project) or `~/.claude/agents/<name>.md` (global).
-Create `.claude/agents/` if it doesn't exist.
 
-Template:
 ```markdown
 ---
 description: [one-line description]
@@ -257,17 +229,11 @@ tools: [tools this agent needs]
 [What this agent specializes in, derived from observed usage]
 
 ## Focus
-
 [Specific focus area, inferred from Agent invocations]
 
 ## Key Instructions
-
 - [Instruction from observed usage pattern]
 - ...
-
-## Output Format
-
-[How results should be reported, if consistent across invocations]
 
 ---
 *Generated by /reflect from [N] Agent invocations*
@@ -275,7 +241,7 @@ tools: [tools this agent needs]
 
 ---
 
-### Step 7: Confirm
+### Step 6: Confirm
 
 ```
 ════════════════════════════════════════════════════════════
@@ -283,14 +249,13 @@ DONE — [N] items applied
 ════════════════════════════════════════════════════════════
   ✓ ~/.claude/CLAUDE.md       +2 entries  ([X] lines total)
   ✓ ./CLAUDE.md               +1 entry    ([Y] lines total)
-  ✓ .claude/commands/         deploy-check.md  db-migrate.md
+  ✓ .claude/commands/         deploy-check.md
   ✓ .claude/agents/           security-reviewer.md
   — Skipped: [K]
 ════════════════════════════════════════════════════════════
 ```
 
-After writing, count lines in each modified CLAUDE.md. If any file exceeds 150 lines, warn:
+If any modified CLAUDE.md exceeds 150 lines, warn:
 ```
-⚠️  ~/.claude/CLAUDE.md is [N] lines — consider splitting into
-    ~/.claude/rules/ files to keep individual files focused.
+⚠️  ~/.claude/CLAUDE.md is [N] lines — consider splitting into ~/.claude/rules/ files.
 ```
