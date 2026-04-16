@@ -63,49 +63,29 @@ Apply `--days N` filter by checking file mtime. Default: 14 days.
 
 ### Step 3: Extract signals
 
-For each session file, extract using Python utilities from `/Users/vampire/code/cc-reflexion/scripts/`:
+Read each session file (JSONL) directly using the Read tool. Parse line by line — each line is a JSON object.
+
+Always filter out entries where `isMeta: true` — they are command expansions, not user messages.
 
 **User messages (corrections, preferences):**
-```bash
-python3 /Users/vampire/code/cc-reflexion/scripts/extract_session_learnings.py SESSION_FILE
-```
+
+Lines with `"type": "user"` where `message.content` contains `{"type": "text"}` items. Read the text and look for correction signals: "no, use X", "don't do Y", "stop doing Z", "actually", "that's wrong", "remember:", "always X", "never X".
 
 **Tool rejections (high-confidence corrections):**
-```bash
-python3 /Users/vampire/code/cc-reflexion/scripts/extract_tool_rejections.py SESSION_FILE
-```
 
-**Retry patterns and tool failures** — look for the same tool called 2+ times in a row with errors, or an assistant block immediately followed by a corrected re-attempt. Extract these as-is from the JSONL: they signal a missing skill or missing CLAUDE.md context.
+Lines with `"type": "user"` where `message.content` contains `{"type": "tool_result", "is_error": true}`. The content text often includes `"the user said:\n[feedback]"` — extract that feedback. Always treat these as high-confidence corrections.
 
-**Decision pivots** — look for sequences where several tool calls happen, then a user message clearly changes direction ("actually, let's do X instead", "forget that, start over"). These signal either a missing skill or a gap in CLAUDE.md context that caused the wrong initial approach.
+**Retry patterns and tool failures:**
+
+Look for assistant blocks where the same tool is called 2+ times in a row with errors, or an assistant block immediately followed by a corrected re-attempt. These signal a missing skill or missing CLAUDE.md context.
+
+**Decision pivots:**
+
+Look for sequences where several tool calls happen, then a user message clearly changes direction ("actually, let's do X instead", "forget that, start over"). These signal either a missing skill or a gap in CLAUDE.md context.
 
 **Agent tool invocations (for subagent detection):**
 
-Agent calls appear in JSONL as `tool_use` entries with `name: "Agent"`. Extract their descriptions:
-```bash
-python3 - << 'PYEOF'
-import json, sys
-from pathlib import Path
-f = Path("SESSION_FILE")
-for line in f.read_text().splitlines():
-    if not line.strip(): continue
-    try:
-        e = json.loads(line)
-    except Exception:
-        continue
-    if e.get("type") != "assistant": continue
-    content = e.get("message", {}).get("content", [])
-    if not isinstance(content, list): continue
-    for item in content:
-        if isinstance(item, dict) and item.get("type") == "tool_use" and item.get("name") == "Agent":
-            inp = item.get("input", {})
-            desc = inp.get("description") or inp.get("prompt", "")[:120]
-            if desc:
-                print(desc)
-PYEOF
-```
-
-Always filter `isMeta: true` entries — they are command expansions, never user corrections.
+Lines with `"type": "assistant"` where `message.content` contains `{"type": "tool_use", "name": "Agent"}`. Extract the `input.description` or first 120 chars of `input.prompt`.
 
 ---
 

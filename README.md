@@ -88,17 +88,8 @@ SUBAGENTS  (1 candidate)
 
 ```
 cc-reflexion/
-├── commands/
-│   └── reflect.md                    # The /reflect skill
-├── scripts/
-│   ├── extract_session_learnings.py  # Extracts user messages from JSONL
-│   ├── extract_tool_rejections.py    # Extracts tool rejection feedback
-│   ├── extract_tool_errors.py        # Extracts repeated tool errors
-│   ├── compare_detection.py          # Compares regex vs semantic detection
-│   └── lib/
-│       ├── reflect_utils.py          # Session parsing, pattern detection
-│       └── semantic_detector.py      # AI-powered semantic analysis
-└── tests/
+└── commands/
+    └── reflect.md    # The /reflect skill
 ```
 
 ## Tips
